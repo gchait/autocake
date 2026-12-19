@@ -60,9 +60,14 @@ There is no timer, because a run in the middle of a session would compete with t
 ## Uninstall
 
 ```bash
-sudo pacman -R autocake    # AUR
+# AUR
+sudo pacman -R autocake
+
+# install.sh
 curl -fsSL https://raw.githubusercontent.com/gchait/autocake/main/install.sh | sudo bash -s -- uninstall
-sudo make uninstall        # from source
+
+# from source
+sudo make uninstall
 ```
 
 ## Requirements
