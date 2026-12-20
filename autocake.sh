@@ -360,7 +360,6 @@ sqm_apply() {
     echo "ERROR: cannot bring ${IFB_DEV} up — ifb support unavailable?" >&2
     exit 1
   }
-  # shellcheck disable=SC2086
   tc qdisc replace dev "${IFACE}" root cake bandwidth "${up_cap}Mbit" ${CAKE_OPTS} || {
     echo "ERROR: cake egress qdisc apply failed on ${IFACE}" >&2
     exit 1

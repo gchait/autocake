@@ -49,8 +49,8 @@ install)
     # GitHub Release object required (a bare git tag suffices), no
     # rate-limited GitHub API, no JSON parsing.
     VERSION=$(curl -fsSL "https://github.com/${REPO}/tags.atom" |
-      grep -m1 -oE '/releases/tag/v[0-9][^"]*' |
-      sed 's|/releases/tag/||')
+      grep -oE '/releases/tag/v[0-9][^"]*' |
+      sed -n '1s|/releases/tag/||p')
     if [ -z "${VERSION}" ]; then
       echo "ERROR: cannot resolve latest tag — set AUTOCAKE_VERSION explicitly" >&2
       exit 1
