@@ -1,30 +1,22 @@
 #!/usr/bin/env bash
-# publish.sh — prepare an autocake AUR submission.
-#
-# Walks through the pre-push steps interactively. Does NOT push to
-# GitHub or AUR — both are left to the user so credentials and
-# identity stay with them. The script pauses at each external action
-# and resumes after Enter.
+# Prepare an AUR submission, pausing for each step you do yourself. It pushes
+# to neither GitHub nor the AUR.
 #
 # Usage: ./publish.sh [VERSION]
-#   VERSION defaults to the pkgver from PKGBUILD (without leading v).
+#   VERSION defaults to pkgver in PKGBUILD.
 #
-# Requires (locally): git, curl, sha256sum, awk, makepkg. Run from Arch.
+# Needs git, curl, sha256sum, awk and makepkg, so run it on Arch.
 
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "$0")" && pwd)
 cd "${REPO_ROOT}"
 
-VERSION="${1:-}"
-if [ -z "${VERSION}" ]; then
-  VERSION=$(awk -F= '/^pkgver=/{print $2; exit}' PKGBUILD)
-fi
+PKGVER=$(awk -F= '/^pkgver=/{print $2; exit}' PKGBUILD)
+VERSION="${1:-${PKGVER}}"
 TAG="v${VERSION}"
 
-# Pull the upstream URL from PKGBUILD instead of hard-coding the org/repo
-# slug, so a fork that updates PKGBUILD's url= field doesn't need to also
-# patch this script.
+# From PKGBUILD, so that a fork only has to change it there.
 REPO_URL=$(awk -F'"' '/^url=/{print $2; exit}' PKGBUILD)
 
 step() { printf '\n=== %s ===\n' "$*"; }
@@ -33,7 +25,6 @@ prompt() {
   read -r _
 }
 
-# --- preflight ---
 step "Preflight"
 [ -f PKGBUILD ] || {
   echo "ERROR: run from repo root" >&2
@@ -45,32 +36,28 @@ BRANCH=$(git rev-parse --abbrev-ref HEAD)
   exit 1
 }
 [ -z "$(git status --porcelain)" ] || {
-  echo "ERROR: working tree dirty — commit or stash first" >&2
+  echo "ERROR: working tree dirty; commit or stash first" >&2
   exit 1
 }
-PKGVER=$(awk -F= '/^pkgver=/{print $2; exit}' PKGBUILD)
 [ "${PKGVER}" = "${VERSION}" ] || {
   echo "ERROR: PKGBUILD pkgver=${PKGVER} differs from requested ${VERSION}" >&2
   exit 1
 }
 echo "OK: clean tree, on main, PKGBUILD pkgver=${VERSION}"
 
-# --- local tag ---
 step "Local tag ${TAG}"
 if git rev-parse --verify --quiet "refs/tags/${TAG}" > /dev/null; then
-  echo "tag ${TAG} already exists locally — reusing"
+  echo "tag ${TAG} already exists locally, reusing"
 else
   git tag -a "${TAG}" -m "autocake ${TAG}"
   echo "created annotated tag ${TAG}"
 fi
 
-# --- push tag prompt ---
 step "Push tag to GitHub"
 echo "Run this yourself (in any terminal):"
 echo "    git push origin ${TAG}"
 prompt "Press Enter once the tag is pushed (Ctrl-C to abort)."
 
-# --- verify tarball ---
 step "Verify GitHub serves the tarball"
 TARBALL_URL="${REPO_URL}/archive/refs/tags/${TAG}.tar.gz"
 TARBALL_PATH="/tmp/autocake-${TAG}.tar.gz"
@@ -85,9 +72,7 @@ SHA=$(sha256sum "${TARBALL_PATH}" | awk '{print $1}')
 echo "tarball OK"
 echo "sha256: ${SHA}"
 
-# --- stage AUR repo ---
-# Upstream PKGBUILD keeps sha256sums=('SKIP') permanently — it's never
-# installed from directly. The real sha lives only in the AUR-side copy.
+# The real hash goes only into the AUR's copy of PKGBUILD.
 step "Stage AUR repo at /tmp/autocake-aur"
 AURDIR="/tmp/autocake-aur"
 rm -rf "${AURDIR}"
@@ -102,11 +87,9 @@ awk -v sha="${SHA}" '
   { print }
 ' "${AURDIR}/PKGBUILD" > "${AURDIR}/PKGBUILD.tmp" && mv "${AURDIR}/PKGBUILD.tmp" "${AURDIR}/PKGBUILD"
 
-# --- .SRCINFO ---
 step "Generate .SRCINFO"
 (cd "${AURDIR}" && makepkg --printsrcinfo > .SRCINFO)
 
-# --- final instructions ---
 step "Push to AUR (run yourself)"
 cat << EOF
 cd ${AURDIR}

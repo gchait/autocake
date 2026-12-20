@@ -1,17 +1,14 @@
 #!/usr/bin/env bash
-# Universal installer for autocake.
-#
-# Downloads the latest release tarball and delegates to `make install`.
-# See Makefile for install path logic and README.md for path conventions.
+# Install the latest release of autocake with `make install`, or remove it.
 #
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/gchait/autocake/main/install.sh | sudo bash
 #   curl -fsSL https://raw.githubusercontent.com/gchait/autocake/main/install.sh | sudo bash -s -- uninstall
 #
-# Honors:
+# Reads:
 #   PREFIX            install root (default: /usr/local)
 #   SYSTEMDDIR        unit directory (default: /etc/systemd/system)
-#   AUTOCAKE_VERSION  tag to install (default: latest GitHub release)
+#   AUTOCAKE_VERSION  tag to install (default: the latest)
 
 set -euo pipefail
 
@@ -42,17 +39,14 @@ install)
 
   VERSION="${AUTOCAKE_VERSION:-latest}"
   if [ "${VERSION}" = latest ]; then
-    # Resolve latest from tags.atom — first /releases/tag/v<digit>… link
-    # is the most recent versioned tag. The v-prefix + leading digit
-    # filter skips floating tags like `nightly`/`stable` that some repos
-    # ship and that GitHub orders by tag-update time, not by semver. No
-    # GitHub Release object required (a bare git tag suffices), no
-    # rate-limited GitHub API, no JSON parsing.
+    # The tag feed needs neither a GitHub Release nor the rate-limited API. Only
+    # v<digit> tags count, since a floating tag such as `nightly` could come
+    # first.
     VERSION=$(curl -fsSL "https://github.com/${REPO}/tags.atom" |
       grep -oE '/releases/tag/v[0-9][^"]*' |
       sed -n '1s|/releases/tag/||p')
     if [ -z "${VERSION}" ]; then
-      echo "ERROR: cannot resolve latest tag — set AUTOCAKE_VERSION explicitly" >&2
+      echo "ERROR: cannot resolve latest tag; set AUTOCAKE_VERSION explicitly" >&2
       exit 1
     fi
   fi
@@ -69,11 +63,7 @@ install)
   echo "Installing to ${BINDIR} (unit at ${SYSTEMDDIR})..."
   ${SUDO} make install PREFIX="${PREFIX}" SYSTEMDDIR="${SYSTEMDDIR}"
 
-  # Notify systemd that the unit changed. Strictly only required on the
-  # upgrade path (re-installing over an already-loaded unit) — for a
-  # fresh install, systemd loads the unit lazily on first reference. But
-  # standard installer hygiene (matches tailscale/ollama/docker) and
-  # symmetric with the uninstall path below.
+  # Needed when this replaces a unit systemd has already loaded.
   ${SUDO} systemctl daemon-reload 2> /dev/null || true
 
   cat << EOF

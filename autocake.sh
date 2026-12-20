@@ -1,26 +1,23 @@
 #!/bin/bash
-# Two invocation modes, selected by argv[0] (symlink basename — not a flag):
-#   autocake        — measure link, apply cake
-#   autocake-off    — remove any cake/ifb state from a previous run
+# Two modes, chosen by the name the script is run as, not by a flag:
+#   autocake        measure the link and apply cake
+#   autocake-off    remove the cake and ifb state of a previous run
 #
-# Usage: ./autocake.sh                                    (apply, auto-elevates)
+# Usage: ./autocake.sh                                    (apply, elevates itself)
 #        ln -s autocake.sh autocake-off; ./autocake-off   (revert)
 #
-# See README.md for the algorithm, requirements, and limitations.
+# README.md has the algorithm, requirements and limitations.
 
 set -uo pipefail
 
-# Capture the literal invocation path before sudo re-exec. readlink -f
-# would canonicalize symlinks away, and we need the symlink basename
-# (e.g. autocake-off) to survive elevation so argv[0] dispatch works.
+# Keep the path as typed: readlink -f would resolve the autocake-off symlink,
+# and its name has to survive the sudo re-exec.
 case "${0}" in
 /*) INVOKED_AS="${0}" ;;
 *) INVOKED_AS="${PWD}/${0}" ;;
 esac
 
-# Mode is decided by the symlink basename. Anything ending in -off (or
-# -off.sh, for the in-repo `ln -s autocake.sh autocake-off` flow) means
-# tear down; anything else means measure and apply.
+# A symlink may also be named autocake-off.sh.
 case "${0##*/}" in
 *-off | *-off.sh) MODE=off ;;
 *) MODE=on ;;
@@ -41,19 +38,14 @@ for cmd in tc curl ip awk head flock modprobe sort; do
   }
 done
 
-# Acquire a host-wide lock so two instances can't fight over the ifb
-# device or tc state. The lock lives on FD 9 for the lifetime of the
-# script — when this process exits (any reason) the kernel closes the FD
-# and the lock releases.
+# One instance at a time, so two can't fight over the ifb device and tc state.
+# The kernel releases the lock when FD 9 closes, however the script exits.
 #
-# Putting the lock file inside a root-only 0700 directory is the only way
-# to keep a local non-root user from holding an exclusive flock on it: a
-# 0644 lock file is world-readable, and on Linux a read-only FD is enough
-# to hold LOCK_EX. /run is the right home for runtime state on any modern
-# Linux; we refuse to start without it rather than fall back to /tmp,
-# which is world-writable and offers no comparable guarantee.
+# The lock file sits in a root-only directory because a read-only FD is enough
+# to hold LOCK_EX, so any user could hold a lock on a world-readable file. That
+# rules out falling back to /tmp when /run is missing.
 [ -d /run ] || {
-  echo "ERROR: /run not present — autocake needs a root-owned runtime directory" >&2
+  echo "ERROR: /run not present; autocake needs a root-owned runtime directory" >&2
   exit 1
 }
 LOCK_DIR="/run/autocake"
@@ -77,23 +69,17 @@ if [ -r "${STATE_FILE}" ]; then
   SAVED_IFACE=$(awk -F= '/^iface=/{print $2; exit}' "${STATE_FILE}")
 fi
 
-# On-mode preflights only. Off-mode neither shapes nor probes, so cake
-# kernel support and curl version are irrelevant to teardown — and a user
-# reverting state on a system with stale tooling should still succeed.
+# Turning shaping off needs neither cake nor a recent curl, so it should still
+# work on a system without them.
 if [ "${MODE}" = on ]; then
-  # Preflight: cake qdisc support. Probes by attaching a no-op cake qdisc to
-  # the loopback interface (and removing it immediately). Catches the kernel
-  # module (sch_cake, mainlined in 4.19) and the iproute2 'cake' keyword
-  # (added in 4.19) in one shot. Failing here surfaces the unsupported-kernel
-  # case before any measurement work.
+  # Attaching cake to loopback checks for both sch_cake in the kernel and the
+  # cake keyword in iproute2 before any measuring.
   modprobe sch_cake 2> /dev/null || true
   if ! tc qdisc replace dev lo root cake 2> /dev/null; then
-    # Distinguish "kernel upgraded, not rebooted yet" from genuine
-    # unsupported-kernel. After a package-manager kernel upgrade, the
-    # running kernel's /lib/modules/$(uname -r) directory is deleted,
-    # so no modules can load until reboot — including sch_cake.
+    # A package manager's kernel upgrade deletes the running kernel's modules,
+    # so nothing can load until a reboot.
     if [ ! -d "/lib/modules/$(uname -r)" ]; then
-      echo "ERROR: /lib/modules/$(uname -r) is missing — running kernel's modules were removed." >&2
+      echo "ERROR: /lib/modules/$(uname -r) is missing: the running kernel's modules were removed." >&2
       echo "  This usually means the kernel package was upgraded but the system hasn't rebooted." >&2
       echo "  Reboot to load the new kernel, then re-run autocake." >&2
     else
@@ -104,10 +90,8 @@ if [ "${MODE}" = on ]; then
   fi
   tc qdisc del dev lo root 2> /dev/null || true
 
-  # Preflight: curl --next, used by the latency probe to reuse a single TLS
-  # connection across samples. Added in curl 7.36 (March 2014). We can't use
-  # `curl --help all` to detect support: --help all is itself curl 7.73+, so
-  # parsing the version string is the only reliable check.
+  # The latency probe needs --next (curl 7.36) to reuse one TLS connection.
+  # This parses the version because `curl --help all` itself needs curl 7.73.
   CURL_VER="$(curl --version | awk 'NR==1{print $2}')"
   if [ "$(printf '7.36.0\n%s\n' "${CURL_VER}" | sort -V | head -n1)" != "7.36.0" ]; then
     echo "ERROR: curl ${CURL_VER} is too old; need >= 7.36 for --next." >&2
@@ -115,25 +99,20 @@ if [ "${MODE}" = on ]; then
   fi
 fi
 
-# --- autodetected from system state ---
-# In off-mode an empty IFACE is tolerable: the user may be reverting state
-# on a disconnected machine, and sqm_off's ifb-device deletion still works
-# without one. tc commands against an empty dev fail silently (they're all
-# `2>/dev/null || true` in sqm_off), so no special-casing is needed there.
-IFACE="$(ip -o route show default 2> /dev/null | awk '{print $5; exit}')"
+# Turning shaping off works without an interface: it still deletes the ifb
+# device, and its tc commands ignore errors.
+default_iface() { ip -o route show default 2> /dev/null | awk '{print $5; exit}'; }
+IFACE="$(default_iface)"
 if [ "${MODE}" = on ] && [ -z "${IFACE}" ]; then
-  # At boot the Wi-Fi association races the service start. Wait up to 60s
-  # (5s × 12) for a default route to appear before giving up. On an already-
-  # up system the first retry finds the route immediately; on a cold boot it
-  # typically resolves within 10–15s. systemd would mark the unit failed on
-  # exit 1 here, so waiting avoids a spurious failure in the journal.
+  # At boot the service can start before Wi-Fi has connected, so wait up to 60s
+  # for a default route instead of leaving a failed unit.
   _waited=0
   until
-    IFACE="$(ip -o route show default 2> /dev/null | awk '{print $5; exit}')"
+    IFACE="$(default_iface)"
     [ -n "${IFACE}" ]
   do
     if [ "${_waited}" -ge 60 ]; then
-      echo "no default route after 60s — giving up" >&2
+      echo "no default route after 60s, giving up" >&2
       exit 1
     fi
     echo "waiting for default route... (${_waited}s)" >&2
@@ -143,14 +122,12 @@ if [ "${MODE}" = on ] && [ -z "${IFACE}" ]; then
 fi
 
 if [ "${MODE}" = on ] && [ ! -d "/sys/class/net/${IFACE}/wireless" ]; then
-  echo "default route is on ${IFACE} (not Wi-Fi) — autocake is for Wi-Fi links only" >&2
+  echo "default route is on ${IFACE} (not Wi-Fi); autocake is for Wi-Fi links only" >&2
   exit 0
 fi
 
-# --- algorithmic constants (not link-specific tuning) ---
-# Download backends. Format: "URL [SIZE_BYTES]" — size omitted means
-# byte-precise template; size present means HTTP Range mirror.
-# One entry per ASN; see README.md § "How it works" for pool design rationale.
+# Download backends, one per network operator. An entry is a URL template that
+# takes a byte count, or a URL and the file's size, to load with HTTP Range.
 DOWNLOAD_BACKENDS=(
   "https://speed.cloudflare.com/__down?bytes=%BYTES%"
   "https://proof.ovh.net/files/1Gb.dat 1073741824"
@@ -159,13 +136,12 @@ DOWNLOAD_BACKENDS=(
   "https://fra-de-ping.vultr.com/vultr.com.1000MB.bin 1048576000"
   "https://ipv4.scaleway.testdebit.info/1G.iso 1073741824"
 )
-# Populated by probe_download_backends. Each entry "url|max_bytes" where
-# max_bytes=0 marks a byte-precise template URL, and >0 marks a fixed-size
-# mirror to be loaded with HTTP Range up to that ceiling.
+# The backends that answered, as "url|max_bytes"; max_bytes is 0 for a URL
+# template.
 WORKING_DOWNLOAD_BACKENDS=()
 SPEEDTEST_UP_URL="https://speed.cloudflare.com/__up"
-# Latency probe backends, tried in order. Connectivity-check endpoints come
-# first (high-frequency polling safe); Cloudflare last (regional blocks).
+# Latency backends, tried in order. The connectivity checks are built for
+# frequent polling; Cloudflare is last because some regions block it.
 LATENCY_BACKENDS=(
   "https://www.google.com/generate_204"
   "http://detectportal.firefox.com/success.txt"
@@ -182,12 +158,11 @@ LOAD_BYTES_MAX=1000000000 # aggregate ceiling; LOAD_TIMEOUT bounds runtime
 CURL_TIMEOUT=20
 LOAD_TIMEOUT=12
 LATENCY_TIMEOUT=10
-# besteffort intentional — see CLAUDE.md. wash on ingress: ISP DSCP marks
-# aren't trustworthy for tin selection regardless of egress mode.
+# CLAUDE.md explains besteffort. Ingress also gets wash because the ISP's DSCP
+# marks can't be trusted.
 CAKE_OPTS="besteffort"
 CAKE_INGRESS_OPTS="besteffort wash"
-# Project-namespaced ifb (12 chars; under IFNAMSIZ=15): `ip link del` won't
-# destroy a foreign ifb0, and `ip link add` EEXIST won't silently reuse one.
+# A name of its own, so this never reuses or deletes someone else's ifb0.
 IFB_DEV="ifb-autocake"
 MIN_MBIT=5
 STREAMING_GREAT_FLOOR=100   # Cloudflare's Streaming-Great download spec (Mbit)
@@ -207,14 +182,11 @@ JITTER_THRESHOLD_MULT=2   # threshold extra = mult * idle_jitter, clamped
 GREAT_JITTER_MS=30        # Cloudflare AIM "Great" loaded-jitter ceiling
 JITTER_GATE_OFF=99999     # sentinel: jitter check disabled on noisy links
 
-# Probe each entry in LATENCY_BACKENDS in order; first that returns 200
-# or 204 to a small request becomes active for all latency probes.
+# Use the first latency backend that returns 200 or 204.
 select_latency_backend() {
   local url code
   for url in "${LATENCY_BACKENDS[@]}"; do
-    # curl always writes "000" on connection failure via -w, but also exits
-    # non-zero — without `|| true` the failure would be lost; without the
-    # post-substitution :- the code field would double up to "000000".
+    # On a connection failure curl writes 000 and exits non-zero.
     code=$(curl -s -o /dev/null --max-time 5 -w '%{http_code}' "${url}" 2> /dev/null || true)
     code="${code:-000}"
     echo "  probe: ${url} → ${code}" >&2
@@ -226,10 +198,8 @@ select_latency_backend() {
   return 1
 }
 
-# Probe every entry in DOWNLOAD_BACKENDS in parallel; populate
-# WORKING_DOWNLOAD_BACKENDS preserving order (so round-robin is deterministic).
-# Probes overlap so total startup cost is one timeout regardless of pool size.
-# Returns 0 if at least one backend works.
+# Probe every download backend in parallel, so startup costs one timeout at
+# most. Succeeds if at least one works.
 probe_download_backends() {
   WORKING_DOWNLOAD_BACKENDS=()
   local probe_dir="${WORKDIR}/probe"
@@ -242,11 +212,8 @@ probe_download_backends() {
     url="${entry%% *}"
     size="${entry#* }"
     [ "${size}" = "${entry}" ] && size=0
-    # Subshell scopes probe_url and code per-backend (full fork, no
-    # leakage to the parent); results are written to indexed files and
-    # replayed in order after `wait` so output and the working-pool
-    # array follow DOWNLOAD_BACKENDS order regardless of which probe
-    # finishes first.
+    # Results go to numbered files and are read back in order, so the pool and
+    # the output don't depend on which probe finishes first.
     (
       case "${url}" in
       *%BYTES%*)
@@ -270,9 +237,7 @@ probe_download_backends() {
     ) &
     pids+=($!)
   done
-  # Wait on the captured probe PIDs only — bare `wait` would also block
-  # on any unrelated background jobs the caller has in flight if this
-  # function is ever called outside of startup.
+  # Only the probes: a bare `wait` would block on any other background job.
   wait "${pids[@]}"
   for ((i = 0; i < n; i++)); do
     [ -s "${probe_dir}/${i}.log" ] && cat "${probe_dir}/${i}.log" >&2
@@ -282,9 +247,8 @@ probe_download_backends() {
   [ "${#WORKING_DOWNLOAD_BACKENDS[@]}" -gt 0 ]
 }
 
-# Resolve the round-robin backend for stream index $1 into url + max_bytes
-# globals. Done in-place (not a subshell) so the next curl call can fire
-# in the background and reach the parent's pid table directly.
+# Set _pick_url and _pick_max for stream index $1. Globals, because a command
+# substitution would make the curl started next a child of a subshell.
 _pick_url=""
 _pick_max=0
 pick_download_backend() {
@@ -295,10 +259,8 @@ pick_download_backend() {
   _pick_max="${entry##*|}"
 }
 
-# Background-fire one download stream against the round-robin backend
-# selected by stream index $4. Pass an empty wfmt for pure-load streams
-# (the loaded probe doesn't read per-stream output); pass a speed/code
-# format string for measurement runs.
+# Start one download in the background, from the backend for stream index $4.
+# $5 is curl's -w format, empty for streams that only generate load.
 download_bg() {
   local out="$1" bytes="$2" timeout="$3" idx="$4" wfmt="$5"
   pick_download_backend "${idx}"
@@ -313,11 +275,9 @@ download_bg() {
   fi
 }
 
-# Background-fire one upload stream against SPEEDTEST_UP_URL. Symmetric to
-# download_bg. Process substitution (not a pipe subshell) keeps curl as the
-# direct background child so $! is curl's PID and on_interrupt reaches it.
-# Upload is single-mirror: no public pool of unauthenticated POST endpoints
-# exists to round-robin across.
+# Start one upload in the background. Process substitution keeps $! as curl's
+# own PID, so on_interrupt can kill it. There is only one upload backend because
+# there are no other public endpoints that accept unauthenticated POSTs.
 upload_bg() {
   local out="$1" bytes="$2" timeout="$3" wfmt="$4"
   local args=(-s -o /dev/null --max-time "${timeout}" -X POST --data-binary @-)
@@ -325,15 +285,14 @@ upload_bg() {
   curl "${args[@]}" "${SPEEDTEST_UP_URL}" < <(head -c "${bytes}" /dev/zero) > "${out}" &
 }
 
-# Reap a list of background PIDs without aborting on already-exited ones.
+# Wait for background PIDs, including ones that already exited.
 wait_all() {
   local pid
   for pid in "$@"; do wait "${pid}" 2> /dev/null || true; done
 }
 
-# sqm_off [iface] — tear down cake on iface (default: $IFACE) and remove the
-# project-namespaced ifb device. Iface arg lets cleanup target the previously
-# shaped device when the default route has shifted since apply time.
+# sqm_off [iface]: remove cake from iface (default: $IFACE) and delete the ifb
+# device. The argument is for an interface shaped before the route changed.
 sqm_off() {
   local iface="${1:-${IFACE:-}}"
   if [ -n "${iface}" ]; then
@@ -346,18 +305,13 @@ sqm_off() {
 
 sqm_apply() {
   local up_cap="${1}" down_cap="${2}"
-  # Critical commands are checked explicitly: we run under `set -uo
-  # pipefail` (no -e), so a silent failure here would let try_pct
-  # measure latency on an unshaped link and report a false pass. The
-  # preflight (cake on lo) catches the common kernel/iproute2 case, but
-  # ifb-module load failures and tc surprises (broken qdisc-replace
-  # races, hardware offload conflicts) only surface at apply time.
-  # On any failure, exit non-zero — the EXIT trap runs sqm_off because
-  # SQM_COMMITTED is still 0, so we leave clean kernel state behind.
+  # Without `set -e`, a failure here would go unnoticed and the unshaped link
+  # would be measured as if it were capped. Exiting runs sqm_off through the
+  # EXIT trap.
   modprobe ifb 2> /dev/null || true
   ip link add "${IFB_DEV}" type ifb 2> /dev/null || true
   ip link set dev "${IFB_DEV}" up || {
-    echo "ERROR: cannot bring ${IFB_DEV} up — ifb support unavailable?" >&2
+    echo "ERROR: cannot bring ${IFB_DEV} up; is ifb supported?" >&2
     exit 1
   }
   tc qdisc replace dev "${IFACE}" root cake bandwidth "${up_cap}Mbit" ${CAKE_OPTS} || {
@@ -368,13 +322,9 @@ sqm_apply() {
     echo "ERROR: ingress qdisc apply failed on ${IFACE}" >&2
     exit 1
   }
-  # The redirect filter is one-shot per ingress qdisc: pinning pref +
-  # handle keeps it from accumulating across the search's many sqm_apply
-  # calls (without those, a 10-iteration search leaves 10 stacked
-  # filters). The kernel can't atomically `replace` a matchall+mirred
-  # filter, so the second and later calls return EEXIST — that's
-  # harmless (the original filter is still installed and still pointing
-  # at ifb-autocake) but noisy, hence the stderr suppression.
+  # A fixed pref and handle keep repeated calls from stacking filters. The
+  # kernel can't replace this kind of filter, so later calls fail with EEXIST
+  # while the first one stays in place.
   tc filter replace dev "${IFACE}" parent ffff: pref 10 handle 0x1 \
     protocol all matchall action mirred egress redirect dev "${IFB_DEV}" \
     2> /dev/null || true
@@ -389,13 +339,12 @@ WORKDIR=$(mktemp -d) || {
   echo "ERROR: mktemp -d failed" >&2
   exit 1
 }
-# SQM_COMMITTED=0 keeps the EXIT trap in rollback mode until the final apply
-# succeeds. on_interrupt calls sqm_off explicitly for message ordering; EXIT
-# path is idempotent.
+# Until the final apply sets SQM_COMMITTED, exiting removes the shaping.
+# on_interrupt also calls sqm_off itself, which is safe to run twice.
 SQM_COMMITTED=0
 on_interrupt() {
   echo
-  echo "Interrupted — disabling SQM"
+  echo "Interrupted, disabling SQM"
   local pids
   pids=$(jobs -p)
   # shellcheck disable=SC2086
@@ -410,26 +359,19 @@ exit_cleanup() {
 trap exit_cleanup EXIT
 trap on_interrupt INT TERM HUP
 
-# HTTP request-response time stats over LATENCY_URL.
-# Uses one curl invocation with --next so the TLS connection is reused;
-# discards the first sample (handshake overhead) and computes percentiles
-# over the rest. Echoes "P75_ms JITTER_ms" where JITTER = P95 - P25.
+# Request times to LATENCY_URL over one TLS connection, as "P75_ms JITTER_ms",
+# where jitter is P95 - P25.
 http_latency_stats() {
   local count="${1}"
-  # --max-time must be set on every --next request: curl resets options
-  # at each --next, so a single timeout on the head only protects the
-  # first request. Without per-request timeouts, a stalled request later
-  # in the chain produces no time_total output and sinks the whole probe.
+  # curl resets its options at each --next, so every request needs --max-time.
   local args=()
   local i
   for ((i = 1; i <= count; i++)); do
     [ "${i}" -gt 1 ] && args+=(--next)
     args+=(-s -o /dev/null --max-time "${LATENCY_TIMEOUT}" -w '%{time_total}\n' "${LATENCY_URL}")
   done
-  # Drop the first sample (TLS handshake) and any sample that reached the
-  # per-request --max-time (curl still emits time_total ≈ LATENCY_TIMEOUT
-  # on timeout; without the LIMIT filter, two timed-out samples poison
-  # P95 by inflating it to the timeout value).
+  # Drop the first sample, which includes the TLS handshake, and any that timed
+  # out, since curl reports a time for those too and they would inflate P95.
   curl "${args[@]}" 2> /dev/null |
     tail -n +2 |
     sort -n -k1 |
@@ -446,7 +388,7 @@ http_latency_stats() {
       '
 }
 
-# IDLE_BURSTS bursts of IDLE_BURST_SAMPLES; echoes the median burst's "P75 JITTER".
+# The median burst's "P75 JITTER" out of IDLE_BURSTS.
 idle_baseline() {
   local i p75 jit pairs=""
   for ((i = 1; i <= IDLE_BURSTS; i++)); do
@@ -459,9 +401,7 @@ idle_baseline() {
     echo "0 0"
     return
   fi
-  # Sort pairs by P75; pick the median row. With odd burst counts the
-  # middle is unambiguous; with even counts we take the lower median,
-  # which biases slightly toward the cleaner observation.
+  # With an even number of bursts this takes the lower of the middle two.
   printf '%s' "${pairs}" | sort -n -k1 | awk '
     { rows[NR] = $0 }
     END {
@@ -493,25 +433,20 @@ measure_parallel() {
       http=0
     }
     codes="${codes}${codes:+,}${http:-curl-fail}"
-    # 200 = full body (Cloudflare template), 206 = Partial Content (Range mirror)
-    # %.0f keeps the running sum in plain decimal: awk's default `print`
-    # would switch to %.6g (e.g. "1.23e+08") above ~1e7, which then has
-    # to be re-parsed by the next awk and is also locale-sensitive on
-    # systems where LC_NUMERIC uses a comma decimal mark.
+    # 200 is a full body from a URL template and 206 a Range response. %.0f
+    # because awk's print switches to exponents on large sums.
     if [ "${http:-0}" = 200 ] || [ "${http:-0}" = 206 ]; then
       total_bps=$(awk -v t="${total_bps}" -v b="${bps:-0}" 'BEGIN{printf "%.0f", t+b}')
     fi
     rm -f "${WORKDIR}/s${i}"
   done
-  # Surface per-stream HTTP codes when no stream succeeded so the caller's
-  # error message points at why (rate limit / CDN error / curl failure).
+  # The codes show why every stream failed, such as a rate limit.
   [ "${total_bps}" = 0 ] && echo "[${dir}: HTTP codes ${codes}]" >&2
   awk -v b="${total_bps}" 'BEGIN{printf "%d", (b*8/1e6) + 0.5}'
 }
 
-# Per-stream bytes so STREAMS streams together sustain LOAD_DURATION_SEC at
-# cap_mbit aggregate, with absolute clamps applied at the aggregate level.
-# Ceiling division so 3 streams target the full cap, not cap-2 Mbit.
+# Bytes each stream needs for all of them together to fill cap_mbit for
+# LOAD_DURATION_SEC. Rounds up, so the streams reach the full cap.
 load_bytes_per_stream() {
   local cap_mbit="${1}"
   local per_stream_mbit=$(((cap_mbit + STREAMS - 1) / STREAMS))
@@ -524,13 +459,11 @@ load_bytes_per_stream() {
   echo "${bytes}"
 }
 
-# Generate bidirectional load with STREAMS parallel streams per direction,
-# return "P75_ms JITTER_ms" under load.
+# "P75_ms JITTER_ms" with STREAMS streams running in each direction.
 #
-# Liveness check before sampling: streams can finish early (fast cap) or 429
-# out (rate-limited backend), either draining the queue for a false-pass read.
-# Require alive ≥ STREAMS-1: tolerates one dropout without making every cap
-# unmeasurable, but still rejects the 1-of-3 partial-drain case.
+# Streams that finish early or get a 429 let the queue drain, which would read
+# as a pass, so this reports 0 0 unless at least STREAMS-1 are still running in
+# each direction when sampling starts.
 loaded_latency_bidir() {
   local down_cap="${1}" up_cap="${2}"
   local down_bytes up_bytes
@@ -569,19 +502,14 @@ loaded_latency_bidir() {
   echo "${lat:-0} ${jit:-0}"
 }
 
-# Predicate: true iff (lat, jit) clears both thresholds and the probe
-# actually produced samples (lat>0). Single source of truth for the
-# pass condition — classify_tag and every gate-check share it.
+# Whether a measurement is within both thresholds. A latency of 0 means the
+# probe got no samples.
 is_pass() {
   local lat="${1}" jit="${2}"
   [ "${lat}" -gt 0 ] && [ "${lat}" -le "${THRESHOLD_MS}" ] && [ "${jit}" -le "${JITTER_THRESHOLD_MS}" ]
 }
 
-# Classify a (lat, jit) pair against the configured thresholds and echo a
-# short bracketed tag — PASS / FAIL (latency) / FAIL (jitter) /
-# FAIL (latency+jitter) / FAIL (probe stalled). Used by every line that
-# reports a measurement so the reader doesn't have to re-derive pass/fail
-# from threshold values that vary per run.
+# PASS, or FAIL with what was over its threshold.
 classify_tag() {
   local lat="${1}" jit="${2}"
   if [ "${lat}" -le 0 ]; then
@@ -604,23 +532,18 @@ classify_tag() {
   fi
 }
 
-# Print one probe summary line: "<prefix>P75=<lat>ms (≤T) jitter=<jit>ms
-# (≤J) [<tag>]". Single format string for every measurement report so the
-# search trace, unshaped check, recheck, and fallback recheck all line up.
+# Print one measurement, its thresholds and whether it passed.
 report_probe() {
   local prefix="${1}" lat="${2}" jit="${3}"
   echo "${prefix}P75=${lat}ms (≤${THRESHOLD_MS}) jitter=${jit}ms (≤${JITTER_THRESHOLD_DISPLAY}) [$(classify_tag "${lat}" "${jit}")]"
 }
 
-# try_pct <pct>: apply cake at pct of measured bandwidth, verify under
-# bidirectional load. Sets LAST_DOWN/LAST_UP on a real test. Returns:
-#   0 — pass (latency and jitter within thresholds)
-#   1 — quality fail (latency or jitter over threshold)
-#   2 — floor skip (down cap below STREAMING_GREAT_FLOOR with floor enabled)
-#   3 — degenerate: cap rounds to 0 Mbit. MIN_MBIT plus the smallest
-#       STEP_PCTS rung make this unreachable in practice; the guard is
-#       defensive. Distinct from 1 so coarse_pass doesn't add it to
-#       QUALITY_FAILED — there's nothing about quality to record.
+# try_pct <pct>: cap at pct of the measured bandwidth and test it under load.
+# Sets LAST_DOWN, LAST_UP and LAST_LAT when it ran a test. Returns:
+#   0  pass
+#   1  latency or jitter over its threshold
+#   2  skipped: the download cap is below STREAMING_GREAT_FLOOR
+#   3  skipped: the cap rounds to 0 Mbit
 try_pct() {
   local pct="${1}"
   local down_cap=$((DL * pct / 100))
@@ -640,8 +563,7 @@ try_pct() {
   LAST_UP="${up_cap}"
   LAST_LAT="${lat}"
 
-  # Track the lowest-latency cap seen anywhere in the search, regardless
-  # of pass/fail, for the best-effort fallback below.
+  # The lowest latency of any cap, for the best-effort fallback.
   if [ "${lat}" -gt 0 ] && [ "${lat}" -lt "${BEST_NEARMISS_LAT}" ]; then
     BEST_NEARMISS_LAT="${lat}"
     BEST_NEARMISS_JIT="${jit}"
@@ -655,11 +577,9 @@ try_pct() {
   return 1
 }
 
-# Walk STEP_PCTS and stop on the first passing cap. Sets BEST_PCT/DOWN/UP
-# and FAIL_PCT (last failing pct, or FAIL_PCT_CEILING if nothing failed).
-# Records caps that failed on quality in QUALITY_FAILED so a streaming-
-# floor retry can skip them — they failed for reasons unrelated to the
-# floor and won't change just because the floor drops.
+# Try each of STEP_PCTS and stop at the first that passes. Sets BEST_* from it,
+# and FAIL_PCT to the last that didn't. QUALITY_FAILED remembers caps over a
+# threshold, so a retry without the streaming floor skips them.
 coarse_pass() {
   BEST_PCT=0
   BEST_DOWN=0
@@ -686,9 +606,8 @@ coarse_pass() {
       return 0
       ;;
     2 | 3)
-      # 2: floor-skipped (the cap might pass on a floor-disabled retry).
-      # 3: degenerate cap (no measurement happened).
-      # Either way, nothing to record in QUALITY_FAILED.
+      # Skipped without a test, so it isn't a quality failure, and a retry
+      # without the floor may still pass it.
       FAIL_PCT="${pct}"
       ;;
     *)
@@ -700,7 +619,7 @@ coarse_pass() {
   return 1
 }
 
-# SQM_COMMITTED=1 after teardown so the EXIT trap doesn't re-run sqm_off.
+# SQM_COMMITTED=1 keeps the EXIT trap from running sqm_off again.
 if [ "${MODE}" = off ]; then
   target_iface="${SAVED_IFACE:-${IFACE}}"
   sqm_off "${target_iface}"
@@ -714,12 +633,8 @@ if [ "${MODE}" = off ]; then
   exit 0
 fi
 
-# ---------- Main flow ----------
-
-# Initial cleanup: clear any cake state on the current iface, plus the
-# iface a previous run shaped if it was different (laptop dock, route
-# change). Without this second pass, a wlan0 → eth0 swap between runs
-# would leave wlan0's mirred filter pointing at the now-deleted ifb.
+# Start unshaped. If the previous run shaped another interface, clear that one
+# too, or its redirect would point at the deleted ifb device.
 sqm_off
 if [ -n "${SAVED_IFACE}" ] && [ "${SAVED_IFACE}" != "${IFACE}" ]; then
   sqm_off "${SAVED_IFACE}"
@@ -727,7 +642,7 @@ fi
 echo "Interface: ${IFACE}"
 echo "Selecting latency probe backend..."
 if ! select_latency_backend; then
-  echo "ERROR: no latency probe backend reachable — every endpoint failed." >&2
+  echo "ERROR: no latency probe backend reachable." >&2
   exit 1
 fi
 echo "  using: ${LATENCY_URL}"
@@ -738,11 +653,11 @@ IDLE_JITTER="${IDLE_JITTER:-0}"
 echo "  idle P75: ${IDLE}ms   idle jitter (P95-P25): ${IDLE_JITTER}ms"
 
 if [ "${IDLE}" -le 0 ]; then
-  echo "ERROR: idle latency probe failed — ${LATENCY_URL} unreachable?" >&2
+  echo "ERROR: idle latency probe failed; is ${LATENCY_URL} reachable?" >&2
   exit 1
 fi
 
-# Adaptive: more samples on noisier links so P75 stays meaningful.
+# More samples on a noisier link, so P75 stays meaningful.
 if [ "${IDLE_JITTER}" -gt "${JITTER_HIGH_MS}" ]; then
   LOADED_SAMPLES="${LOADED_SAMPLES_HIGH}"
 elif [ "${IDLE_JITTER}" -lt "${JITTER_LOW_MS}" ]; then
@@ -770,25 +685,21 @@ echo "  loaded samples per probe: ${LOADED_SAMPLES}"
 
 echo "Probing download backends..."
 if ! probe_download_backends; then
-  echo "ERROR: no download backend reachable — every mirror failed the probe." >&2
+  echo "ERROR: no download backend reachable." >&2
   exit 1
 fi
 echo "  pool: ${#WORKING_DOWNLOAD_BACKENDS[@]} of ${#DOWNLOAD_BACKENDS[@]} backends responded"
 for _entry in "${WORKING_DOWNLOAD_BACKENDS[@]}"; do
   echo "    ${_entry%|*}"
 done
-# Cap STREAMS at pool size so round-robin gives each backend at most one
-# stream. With STREAMS=3 and a 2-backend pool, the original code would
-# send streams 0+2 to backend 0 — Cloudflare's pattern is to 429 under
-# that sustained 2-stream load, which then cascades into every loaded
-# probe stalling. One-stream-per-backend keeps individual mirror load
-# below their rate-limit thresholds.
+# One stream per backend at most: Cloudflare returns 429 under two sustained
+# streams, which stalls every probe that follows.
 if [ "${#WORKING_DOWNLOAD_BACKENDS[@]}" -lt "${STREAMS}" ]; then
   echo "  STREAMS reduced from ${STREAMS} to ${#WORKING_DOWNLOAD_BACKENDS[@]} (one stream per backend; avoids double-loading any single mirror)"
   STREAMS="${#WORKING_DOWNLOAD_BACKENDS[@]}"
 fi
 if [ "${STREAMS}" -eq 1 ]; then
-  echo "  WARNING: single-stream probe — on fast links the queue may not stay full,"
+  echo "  WARNING: single-stream probe: on fast links the queue may not stay full,"
   echo "    so the latency reading can falsely look idle. Re-run when more mirrors are reachable."
 fi
 echo "Measuring sustained throughput (${STREAMS} parallel streams per direction, distributed across pool)..."
@@ -798,11 +709,11 @@ echo "  down: ${DL} Mbit (aggregate of ${STREAMS} streams)"
 echo "  up:   ${UL} Mbit (aggregate of ${STREAMS} streams)"
 
 if [ "${DL:-0}" -lt "${MIN_MBIT}" ] || [ "${UL:-0}" -lt "${MIN_MBIT}" ]; then
-  echo "ERROR: throughput measurement failed (down=${DL} up=${UL}) — leaving unshaped" >&2
+  echo "ERROR: throughput measurement failed (down=${DL} up=${UL}); leaving unshaped" >&2
   exit 1
 fi
 
-# Streaming-Great floor only kicks in if the link has comfortable headroom.
+# Enforce the floor only when the link has room above it.
 if [ "${DL}" -ge $((STREAMING_GREAT_FLOOR + STREAMING_FLOOR_HEADROOM)) ]; then
   ENFORCE_STREAMING_FLOOR=1
   echo "  enforcing Streaming-Great floor: down cap ≥ ${STREAMING_GREAT_FLOOR} Mbit"
@@ -812,25 +723,17 @@ fi
 
 echo "Target: loaded latency ≤ ${THRESHOLD_MS}ms under bidirectional load"
 
-# Shape-or-skip: if the unshaped link already meets both gates, installing
-# any cap would just throttle for no win. SQM was already cleared at the
-# top of the run, so this measures the genuine unshaped behavior.
+# If the unshaped link already passes, a cap would only slow it down.
 echo "Testing unshaped link under bidirectional load..."
 read -r UNSHAPED_LAT UNSHAPED_JIT < <(loaded_latency_bidir "${DL}" "${UL}")
 report_probe "  unshaped: " "${UNSHAPED_LAT}" "${UNSHAPED_JIT}"
 if is_pass "${UNSHAPED_LAT}" "${UNSHAPED_JIT}"; then
-  echo "SQM not needed — link already meets thresholds unshaped. Leaving off."
+  echo "SQM not needed: the link meets the thresholds unshaped."
   exit 0
 fi
 
-# Coarse pass: walk the step ladder until one passes.
-# QUALITY_FAILED accumulates space-delimited integer pcts; the membership
-# test in coarse_pass (`case " ${QUALITY_FAILED} " in *" ${pct} "*)`)
-# pads with spaces on both ends so e.g. "5" doesn't match inside "35".
-# The current STEP_PCTS values (35/50/65/80/92) have no substring
-# overlap, but if you add overlapping values (5, 50, 500) the format is
-# still safe — don't switch to a non-space delimiter or to bare
-# concatenation without re-checking the match.
+# QUALITY_FAILED is space-separated, and coarse_pass matches it with spaces on
+# both sides so that 5 doesn't match 35.
 QUALITY_FAILED=""
 BEST_NEARMISS_LAT=999999
 BEST_NEARMISS_JIT=999999
@@ -839,7 +742,6 @@ BEST_NEARMISS_DOWN=0
 BEST_NEARMISS_UP=0
 coarse_pass || true
 
-# If the streaming-great floor caused all caps to be skipped, retry without it.
 if [ "${BEST_PCT}" -eq 0 ] && [ "${ENFORCE_STREAMING_FLOOR}" -eq 1 ]; then
   echo "Streaming-Great floor blocked every passing cap; retrying without floor..."
   ENFORCE_STREAMING_FLOOR=0
@@ -862,19 +764,15 @@ if [ "${BEST_PCT}" -eq 0 ] && [ "${BEST_NEARMISS_LAT}" -lt 999999 ] && [ "${UNSH
 fi
 
 if [ "${BEST_PCT}" -eq 0 ]; then
-  echo "No cap produced acceptable loaded latency — leaving SQM off." >&2
+  echo "No cap produced acceptable loaded latency; leaving SQM off." >&2
   sqm_off
   exit 1
 fi
 
-# Snapshot the pre-refine winner. If refine then advances BEST_PCT upward
-# and the recheck below rejects it, this is the rung we step back to —
-# it's already passed once, so it's a real fallback rather than an
-# arbitrary distance off the refined value.
+# A cap that has passed, to step back to if a refined one fails the recheck.
 ORIG_COARSE_PCT="${BEST_PCT}"
 
-# Refine: binary-search upward between BEST_PCT (passing) and FAIL_PCT (failing,
-# or the ceiling if nothing failed above).
+# Binary search between the passing cap and the next one up that failed.
 if [ "${FAIL_PCT}" -gt "${BEST_PCT}" ]; then
   echo "Refining between ${BEST_PCT}% and ${FAIL_PCT}% (up to ${REFINE_ITERS} iterations)..."
   LO="${BEST_PCT}"
@@ -905,24 +803,21 @@ if [ "${BEST_EFFORT}" -eq 1 ]; then
 elif is_pass "${RECHECK_LAT}" "${RECHECK_JIT}"; then
   echo "  stable"
 else
-  # Prefer falling back to the coarse-pass winner if refine moved us
-  # above it — that rung passed once already, so it's a real candidate.
-  # Otherwise drop a small heuristic step (refine never advanced past
-  # coarse, so there's no prior passing rung to retreat to).
+  # Go back to the coarse pass's cap if refining went above it, since it passed
+  # once already. Otherwise step down a little.
   if [ "${BEST_PCT}" -gt "${ORIG_COARSE_PCT}" ]; then
     FALLBACK_PCT="${ORIG_COARSE_PCT}"
   else
     FALLBACK_PCT=$((BEST_PCT - 5))
   fi
   if [ "${FALLBACK_PCT}" -ge 30 ]; then
-    echo "  not stable — stepping down to ${FALLBACK_PCT}%"
+    echo "  not stable, stepping down to ${FALLBACK_PCT}%"
     try_pct "${FALLBACK_PCT}"
     rc=$?
     case "${rc}" in
     0)
-      # Double-check the fallback before committing — the same transient
-      # variance that broke the original recheck could have produced a
-      # false-pass on the step-down. try_pct already left the cap installed.
+      # Test again before settling, since the variance that failed the recheck
+      # could also pass a bad cap. try_pct left this cap applied.
       read -r FB_LAT FB_JIT < <(loaded_latency_bidir "${LAST_DOWN}" "${LAST_UP}")
       report_probe "  fallback recheck: " "${FB_LAT}" "${FB_JIT}"
       if is_pass "${FB_LAT}" "${FB_JIT}"; then
@@ -935,30 +830,27 @@ else
         USED_STEPDOWN=1
         echo "  fallback stable"
       else
-        echo "  fallback also unstable — keeping ${BEST_PCT}% (link may be transient)"
+        echo "  fallback also unstable, keeping ${BEST_PCT}% (link may be transient)"
         UNSTABLE_COMMIT=1
       fi
       ;;
     2)
-      # Floor blocks the fallback rung. The original recheck still failed,
-      # so the committed cap is genuinely unstable — the floor only tells
-      # us we can't legally try lower, not that the cap is good.
-      echo "  fallback rung below Streaming-Great floor — keeping ${BEST_PCT}%"
+      # The committed cap still failed its recheck, whatever the floor allows.
+      echo "  fallback rung below Streaming-Great floor, keeping ${BEST_PCT}%"
       UNSTABLE_COMMIT=1
       ;;
     *)
-      echo "  step-down probe also failed — keeping ${BEST_PCT}% (link may be transient)"
+      echo "  step-down probe also failed, keeping ${BEST_PCT}% (link may be transient)"
       UNSTABLE_COMMIT=1
       ;;
     esac
   else
-    echo "  not stable but already at floor — keeping ${BEST_PCT}%"
+    echo "  not stable but already at floor, keeping ${BEST_PCT}%"
     UNSTABLE_COMMIT=1
   fi
 fi
 
-# Confidence label: pure synthesis of already-collected signals, no extra probing.
-#   + idle jitter      + pool size      + recheck delta      + which path won
+# Confidence comes from measurements already taken.
 CONF_SCORE=0
 CONF_NOTES=()
 if [ "${IDLE_JITTER}" -le "${JITTER_LOW_MS}" ]; then
@@ -974,11 +866,8 @@ else
   CONF_SCORE=$((CONF_SCORE - 1))
   CONF_NOTES+=("only 1 download backend in pool")
 fi
-# Recheck-vs-search delta: rewards consistency only when the recheck
-# actually passed. Two failing samples that happen to agree aren't
-# evidence the cap is good — they're evidence the cap is consistently
-# bad. The drift penalty applies regardless: large run-to-run swings
-# always reduce confidence.
+# A recheck that agrees with the search counts only if it passed, since two
+# failures can agree too. A large difference always counts against it.
 if [ "${BEST_LAT:-0}" -gt 0 ] && [ "${RECHECK_LAT:-0}" -gt 0 ]; then
   RECHECK_DELTA=$((RECHECK_LAT - BEST_LAT))
   [ "${RECHECK_DELTA}" -lt 0 ] && RECHECK_DELTA=$((-RECHECK_DELTA))
@@ -1007,7 +896,7 @@ else
   CONFIDENCE="low"
 fi
 
-# Refinement / fallback may have left a different cap active; re-apply best.
+# The last cap tested may not be the best one, so apply that again.
 sqm_apply "${BEST_UP}" "${BEST_DOWN}"
 SQM_COMMITTED=1
 # Best-effort: a write failure here doesn't undo the successful apply.
@@ -1019,7 +908,7 @@ SQM_COMMITTED=1
   printf 'up_mbit=%s\n' "${BEST_UP}"
   printf 'applied_at=%s\n' "$(date -u +%FT%TZ)"
 } > "${STATE_FILE}" 2> /dev/null || true
-echo "SQM ON at ${BEST_PCT}% — DOWN=${BEST_DOWN}Mbit UP=${BEST_UP}Mbit  [confidence: ${CONFIDENCE} (${CONF_SCORE})]"
+echo "SQM ON at ${BEST_PCT}%: DOWN=${BEST_DOWN}Mbit UP=${BEST_UP}Mbit  [confidence: ${CONFIDENCE} (${CONF_SCORE})]"
 if [ "${#CONF_NOTES[@]}" -gt 0 ]; then
   for _note in "${CONF_NOTES[@]}"; do
     echo "  note: ${_note}"

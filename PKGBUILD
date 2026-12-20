@@ -7,20 +7,16 @@ arch=('any')
 url="https://github.com/gchait/autocake"
 license=('MIT')
 depends=('bash' 'iproute2' 'curl')
-# No makedepends: base-devel is assumed installed for AUR builds, which
-# already provides make, sed, install, etc. Listing them is discouraged
-# per current Arch packaging guidelines.
+# No makedepends: building from the AUR assumes base-devel, which has them all.
 source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
-# Upstream keeps SKIP; publish.sh fills the real hash into the AUR-side
-# copy at submission time so this file never needs to be edited per
-# release. Users install from AUR, never from this PKGBUILD directly.
+# publish.sh fills in the real hash in the AUR's copy.
 sha256sums=('SKIP')
 install=$pkgname.install
 
 package() {
   cd "$pkgname-$pkgver"
 
-  # Arch-conventional paths — see README.md § Install for rationale.
+  # README.md explains the paths under Install.
   make install \
     DESTDIR="$pkgdir" \
     PREFIX=/usr \

@@ -1,13 +1,8 @@
-# autocake — install logic.
+# install.sh uses the defaults below; the AUR package sets /usr and
+# /usr/lib/systemd/system.
 #
-# Single source of truth for both `install.sh` (curl | bash, defaults to
-# /usr/local + /etc/systemd/system) and the AUR PKGBUILD (overrides to
-# /usr + /usr/lib/systemd/system per Arch packaging convention).
-#
-# Variables follow GNU Coding Standards where they apply. SYSTEMDDIR is
-# not a GNU variable: systemd's own convention is /usr/lib/systemd/system
-# for distro-shipped units and /etc/systemd/system for admin-installed
-# ones, so we expose it independently of PREFIX rather than deriving it.
+# SYSTEMDDIR doesn't follow PREFIX because systemd keeps an administrator's
+# units in /etc/systemd/system whatever the prefix.
 
 PREFIX     ?= /usr/local
 BINDIR     ?= $(PREFIX)/bin
@@ -20,13 +15,11 @@ INSTALL    ?= install
 
 all: autocake.service
 
-# Generate the unit from the template so ExecStart/ExecStop point at the
-# right BINDIR for whichever install path is invoking us. Relative-target
-# symlink (`ln -sf autocake ...`, not an absolute path) so the link
-# survives DESTDIR staging and resolves correctly once installed.
+# ExecStart and ExecStop have to point at the BINDIR being installed to.
 autocake.service: autocake.service.in
 	sed 's|@BINDIR@|$(BINDIR)|g' $< > $@
 
+# The symlink is relative so that it still works after staging in DESTDIR.
 install: autocake.service
 	$(INSTALL) -Dm755 autocake.sh $(DESTDIR)$(BINDIR)/autocake
 	ln -sf autocake $(DESTDIR)$(BINDIR)/autocake-off

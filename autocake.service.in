@@ -1,5 +1,5 @@
 [Unit]
-Description=autocake — measure link and apply cake SQM
+Description=autocake: measure link and apply cake SQM
 Wants=network-online.target
 After=network-online.target
 
@@ -8,9 +8,8 @@ Type=oneshot
 ExecStart=@BINDIR@/autocake
 ExecStop=@BINDIR@/autocake-off
 RemainAfterExit=yes
-# Default TimeoutStartSec is 90s, but a worst-case run can exceed 3 minutes.
-# autocake has its own per-operation curl timeouts so it won't hang
-# indefinitely; this just keeps systemd from killing a long run on a slow link.
+# A run on a slow link can take more than 3 minutes, over the default 90s.
+# Each curl call has its own timeout, so a run can't hang.
 TimeoutStartSec=600
 
 [Install]
