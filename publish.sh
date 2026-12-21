@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Prepare an AUR submission, pausing for each step you do yourself. It pushes
 # to neither GitHub nor the AUR.
 #
@@ -9,7 +9,7 @@
 
 set -euo pipefail
 
-REPO_ROOT=$(cd "$(dirname "$0")" && pwd)
+REPO_ROOT=$(cd "$(dirname "${0}")" && pwd)
 cd "${REPO_ROOT}"
 
 PKGVER=$(awk -F= '/^pkgver=/{print $2; exit}' PKGBUILD)
@@ -19,9 +19,9 @@ TAG="v${VERSION}"
 # From PKGBUILD, so that a fork only has to change it there.
 REPO_URL=$(awk -F'"' '/^url=/{print $2; exit}' PKGBUILD)
 
-step() { printf '\n=== %s ===\n' "$*"; }
+step() { printf '\n=== %s ===\n' "${*}"; }
 prompt() {
-  printf '%s ' "$*"
+  printf '%s ' "${*}"
   read -r _
 }
 

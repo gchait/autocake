@@ -8,20 +8,20 @@ url="https://github.com/gchait/autocake"
 license=('MIT')
 depends=('bash' 'iproute2' 'curl')
 # No makedepends: building from the AUR assumes base-devel, which has them all.
-source=("$pkgname-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
+source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/v${pkgver}.tar.gz")
 # publish.sh fills in the real hash in the AUR's copy.
 sha256sums=('SKIP')
-install=$pkgname.install
+install=${pkgname}.install
 
 package() {
-  cd "$pkgname-$pkgver"
+  cd "${pkgname}-${pkgver}"
 
   # README.md explains the paths under Install.
   make install \
-    DESTDIR="$pkgdir" \
+    DESTDIR="${pkgdir}" \
     PREFIX=/usr \
     SYSTEMDDIR=/usr/lib/systemd/system
 
-  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
 }

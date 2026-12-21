@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/bash
 # Install the latest release of autocake with `make install`, or remove it.
 #
 # Usage:

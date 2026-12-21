@@ -235,7 +235,7 @@ probe_download_backends() {
         ;;
       esac
     ) &
-    pids+=($!)
+    pids+=(${!})
   done
   # Only the probes: a bare `wait` would block on any other background job.
   wait "${pids[@]}"
@@ -262,7 +262,7 @@ pick_download_backend() {
 # Start one download in the background, from the backend for stream index $4.
 # $5 is curl's -w format, empty for streams that only generate load.
 download_bg() {
-  local out="$1" bytes="$2" timeout="$3" idx="$4" wfmt="$5"
+  local out="${1}" bytes="${2}" timeout="${3}" idx="${4}" wfmt="${5}"
   pick_download_backend "${idx}"
   local args=(-s -o /dev/null --max-time "${timeout}")
   [ -n "${wfmt}" ] && args+=(-w "${wfmt}")
@@ -279,7 +279,7 @@ download_bg() {
 # own PID, so on_interrupt can kill it. There is only one upload backend because
 # there are no other public endpoints that accept unauthenticated POSTs.
 upload_bg() {
-  local out="$1" bytes="$2" timeout="$3" wfmt="$4"
+  local out="${1}" bytes="${2}" timeout="${3}" wfmt="${4}"
   local args=(-s -o /dev/null --max-time "${timeout}" -X POST --data-binary @-)
   [ -n "${wfmt}" ] && args+=(-w "${wfmt}")
   curl "${args[@]}" "${SPEEDTEST_UP_URL}" < <(head -c "${bytes}" /dev/zero) > "${out}" &
@@ -288,7 +288,7 @@ upload_bg() {
 # Wait for background PIDs, including ones that already exited.
 wait_all() {
   local pid
-  for pid in "$@"; do wait "${pid}" 2> /dev/null || true; done
+  for pid in "${@}"; do wait "${pid}" 2> /dev/null || true; done
 }
 
 # sqm_off [iface]: remove cake from iface (default: $IFACE) and delete the ifb
@@ -422,7 +422,7 @@ measure_parallel() {
     else
       upload_bg "${WORKDIR}/s${i}" "${bytes}" "${CURL_TIMEOUT}" '%{speed_upload} %{http_code}\n'
     fi
-    pids+=("$!")
+    pids+=("${!}")
   done
   wait_all "${pids[@]}"
 
@@ -474,9 +474,9 @@ loaded_latency_bidir() {
   local i
   for ((i = 1; i <= STREAMS; i++)); do
     download_bg /dev/null "${down_bytes}" "${LOAD_TIMEOUT}" "$((i - 1))" ''
-    down_pids+=("$!")
+    down_pids+=("${!}")
     upload_bg /dev/null "${up_bytes}" "${LOAD_TIMEOUT}" ''
-    up_pids+=("$!")
+    up_pids+=("${!}")
   done
 
   sleep 2
@@ -596,7 +596,7 @@ coarse_pass() {
       ;;
     esac
     try_pct "${pct}"
-    rc=$?
+    rc=${?}
     case "${rc}" in
     0)
       BEST_PCT="${pct}"
@@ -813,7 +813,7 @@ else
   if [ "${FALLBACK_PCT}" -ge 30 ]; then
     echo "  not stable, stepping down to ${FALLBACK_PCT}%"
     try_pct "${FALLBACK_PCT}"
-    rc=$?
+    rc=${?}
     case "${rc}" in
     0)
       # Test again before settling, since the variance that failed the recheck
